@@ -22,6 +22,7 @@ if [ ! -d "$WORK/v4/.git" ]; then
 fi
 V4="$WORK/v4"
 OUT="$WORK/obj/r$REV"; mkdir -p "$OUT" "$WORK/out"
+NAME=rsdkv4; [ "$REV" != "3" ] && NAME="rsdkv4-r$REV"   # REV=3 -> rsdkv4.js (newer, Origins data), REV=2 -> rsdkv4-r2.js (older 2013 data)
 
 cd "$V4"
 SRC=$(grep -o 'dependencies/all/tinyxml2/tinyxml2.cpp\|RSDKv4/[A-Za-z0-9/]*\.cpp' CMakeLists.txt | sort -u)
@@ -34,6 +35,6 @@ em++ $(find "$OUT" -name '*.o') -O2 -sUSE_SDL=2 -sUSE_OGG=1 -sUSE_VORBIS=1 -lidb
   -sLEGACY_GL_EMULATION=1 -sMIN_WEBGL_VERSION=1 -sMAX_WEBGL_VERSION=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 \
   -sMODULARIZE=1 -sEXPORT_NAME=createRSDK -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 -sFORCE_FILESYSTEM=1 -sENVIRONMENT=web \
   -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,callMain -sEXPORTED_FUNCTIONS=_main,_RSDKFrameCount,_RSDKGameRect,_RSDKSetMobile \
-  -sASSERTIONS=0 -sSTACK_SIZE=2097152 -o "$WORK/out/rsdkv4.js"
+  -sASSERTIONS=0 -sSTACK_SIZE=2097152 -o "$WORK/out/$NAME.js"
 ls -la "$WORK/out"
-echo "Copy $WORK/out/rsdkv4.js and rsdkv4.wasm next to index.html."
+echo "Copy $WORK/out/$NAME.js and $NAME.wasm next to index.html."
