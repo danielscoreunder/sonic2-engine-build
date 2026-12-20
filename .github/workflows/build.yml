@@ -1,28 +1,25 @@
 name: Build engine
 on:
   workflow_dispatch:
-    inputs:
-      rev:
-        description: "Engine revision (3 = Sonic Origins data, 2 = older 2013 data)"
-        default: "3"
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build rsdkv4.js and rsdkv4.wasm
-        env:
-          REV: ${{ github.event.inputs.rev }}
+      - name: Build both engines (newer for Origins data, older for 2013 data)
         run: |
           git clone --depth 1 https://github.com/emscripten-core/emsdk.git
           ./emsdk/emsdk install latest
           ./emsdk/emsdk activate latest
           source ./emsdk/emsdk_env.sh
           chmod +x build.sh cc.sh
-          ./build.sh
+          REV=3 ./build.sh
+          REV=2 ./build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: sonic2-engine
+          name: sonic2-engines
           path: |
             _build/out/rsdkv4.js
             _build/out/rsdkv4.wasm
+            _build/out/rsdkv4-r2.js
+            _build/out/rsdkv4-r2.wasm
