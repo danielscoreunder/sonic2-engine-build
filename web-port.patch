@@ -1,0 +1,589 @@
+diff --git a/RSDKv4/Audio.cpp b/RSDKv4/Audio.cpp
+index 9413f2a..a1aa83f 100644
+--- a/RSDKv4/Audio.cpp
++++ b/RSDKv4/Audio.cpp
+@@ -50,6 +50,11 @@ int InitAudioPlayback()
+ 
+ #if !RETRO_USE_ORIGINAL_CODE
+ #if RETRO_USING_SDL1 || RETRO_USING_SDL2
++#if defined(__EMSCRIPTEN__) && RETRO_USING_SDL2
++    // SDL_Init(SDL_INIT_EVERYTHING) stops early on the web, so make sure audio is up
++    if (!SDL_WasInit(SDL_INIT_AUDIO))
++        SDL_InitSubSystem(SDL_INIT_AUDIO);
++#endif
+     SDL_AudioSpec want;
+     want.freq     = AUDIO_FREQUENCY;
+     want.format   = AUDIO_FORMAT;
+diff --git a/RSDKv4/Drawing.cpp b/RSDKv4/Drawing.cpp
+index 9f4b6d2..cbfc66c 100644
+--- a/RSDKv4/Drawing.cpp
++++ b/RSDKv4/Drawing.cpp
+@@ -74,7 +74,7 @@ int InitRenderDevice()
+ #if RETRO_USING_OPENGL
+     flags |= SDL_WINDOW_OPENGL;
+ 
+-#if RETRO_PLATFORM != RETRO_OSX // dude idk either you just gotta trust that this works
++#if RETRO_PLATFORM != RETRO_OSX && !defined(__EMSCRIPTEN__) // dude idk either you just gotta trust that this works
+ #if RETRO_PLATFORM != RETRO_ANDROID
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+ #else
+@@ -86,7 +86,7 @@ int InitRenderDevice()
+     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
+ #endif
+ #endif
+-#if RETRO_DEVICETYPE == RETRO_MOBILE
++#if RETRO_DEVICETYPE == RETRO_MOBILE && !defined(__EMSCRIPTEN__)
+     Engine.startFullScreen = true;
+ 
+     SDL_DisplayMode dm;
+diff --git a/RSDKv4/NativeObjects/MultiplayerScreen.cpp b/RSDKv4/NativeObjects/MultiplayerScreen.cpp
+index 616f334..558ee6d 100644
+--- a/RSDKv4/NativeObjects/MultiplayerScreen.cpp
++++ b/RSDKv4/NativeObjects/MultiplayerScreen.cpp
+@@ -555,7 +555,7 @@ void MultiplayerScreen_Main(void *objPtr)
+                         char buffer[0x30];
+                         int code = GetRoomCode();
+                         sprintf(buffer, "%08X", code);
+-                        SDL_SetClipboardText(buffer);
++                        NetSetClipboardText(buffer);
+                     }
+                     if (keyPress.B) {
+                         self->dialog = CREATE_ENTITY(DialogPanel);
+@@ -586,7 +586,7 @@ void MultiplayerScreen_Main(void *objPtr)
+                         char buffer[0x30];
+                         int code = GetRoomCode();
+                         sprintf(buffer, "%08X", code);
+-                        SDL_SetClipboardText(buffer);
++                        NetSetClipboardText(buffer);
+                     }
+                     if (keyPress.B || self->backPressed) {
+                         self->backPressed = false;
+@@ -678,7 +678,7 @@ void MultiplayerScreen_Main(void *objPtr)
+                         else if (self->selectedButton == MULTIPLAYERSCREEN_BUTTON_PASTE) {
+                             self->buttons[MULTIPLAYERSCREEN_BUTTON_PASTE]->state = PUSHBUTTON_STATE_FLASHING;
+                             char buf[0x30];
+-                            char *txt = SDL_GetClipboardText(); // easier bc we must SDL free after
++                            char *txt = NetGetClipboardText(); // easier bc we must SDL free after
+                             if (StrLength(txt) && StrLength(txt) < 0x30 - 2) {
+                                 StrCopy(buf, "0x");
+                                 StrAdd(buf, txt);
+@@ -815,7 +815,7 @@ void MultiplayerScreen_Main(void *objPtr)
+                     else if (self->buttons[MULTIPLAYERSCREEN_BUTTON_PASTE]->state == PUSHBUTTON_STATE_SELECTED) {
+                         self->buttons[MULTIPLAYERSCREEN_BUTTON_PASTE]->state = PUSHBUTTON_STATE_FLASHING;
+                         char buf[0x30];
+-                        char *txt = SDL_GetClipboardText(); // easier bc we must SDL free after
++                        char *txt = NetGetClipboardText(); // easier bc we must SDL free after
+                         if (StrLength(txt) && StrLength(txt) < 0x30 - 2) {
+                             StrCopy(buf, "0x");
+                             StrAdd(buf, txt);
+diff --git a/RSDKv4/Networking.cpp b/RSDKv4/Networking.cpp
+index 1be9508..eec515f 100644
+--- a/RSDKv4/Networking.cpp
++++ b/RSDKv4/Networking.cpp
+@@ -1,5 +1,7 @@
+ #include "RetroEngine.hpp"
+-#if RETRO_USE_NETWORKING
++#if RETRO_USE_NETWORKING && defined(__EMSCRIPTEN__)
++#include "NetworkingWeb.inl"
++#elif RETRO_USE_NETWORKING
+ 
+ #include <cstdlib>
+ #include <deque>
+diff --git a/RSDKv4/Networking.hpp b/RSDKv4/Networking.hpp
+index b30307a..fcaee86 100644
+--- a/RSDKv4/Networking.hpp
++++ b/RSDKv4/Networking.hpp
+@@ -73,5 +73,14 @@ void SetRoomCode(int code);
+ 
+ void SetNetworkGameName(int *unused, const char *name);
+ 
++#ifdef __EMSCRIPTEN__
++void PumpNetwork();
++char *NetGetClipboardText();
++void NetSetClipboardText(const char *text);
++#else
++#define NetGetClipboardText() SDL_GetClipboardText()
++#define NetSetClipboardText(text) SDL_SetClipboardText(text)
++#endif
++
+ #endif
+ #endif
+diff --git a/RSDKv4/NetworkingWeb.inl b/RSDKv4/NetworkingWeb.inl
+new file mode 100644
+index 0000000..62f6b52
+--- /dev/null
++++ b/RSDKv4/NetworkingWeb.inl
+@@ -0,0 +1,315 @@
++// Web (Emscripten) transport for the 2P VS protocol.
++// Browsers have no UDP sockets, so instead of talking to Server.py this build talks to a small JS "virtual server"
++// (netplay.js, window.RSDKNet) that runs the room logic over a WebRTC data channel. The protocol and the state
++// machine below are otherwise identical to the native asio version.
++#include <deque>
++#include <memory>
++#include <emscripten.h>
++
++char networkHost[64];
++char networkGame[7] = "SONIC2";
++int networkPort     = 50;
++int dcError         = 0;
++float lastPing      = 0;
++
++bool waitingForPing = false;
++
++uint64_t lastTime = 0;
++
++extern "C" {
++// implemented in netplay_lib.js
++void rsdk_net_reset();
++void rsdk_net_send(const void *buf, int len);
++int rsdk_net_recv(void *buf, int maxLen);
++int rsdk_net_pending_code(char *buf, int maxLen);
++void rsdk_net_copy_text(const char *text);
++}
++
++// how many bytes of a packet actually carry information (the struct is 4KB, the useful part is tiny)
++static int PacketWireLength(const ServerPacket &p)
++{
++    int len = 16;
++    if (p.header == CL_DATA || p.header == CL_DATA_VERIFIED) {
++        switch (p.data.multiData.type) {
++            case 0: len += 8; break;
++            case 1: len += 4 + (int)sizeof(Entity); break;
++            case 2: len += 12; break;
++            default: len = PACKET_SIZE; break;
++        }
++    }
++    else if (p.header == CL_REQUEST_CODE)
++        len += 8; // preferred room code mask + bits
++    if (len > PACKET_SIZE)
++        len = PACKET_SIZE;
++    return len;
++}
++
++class NetworkSession
++{
++public:
++    bool running = false;
++
++    NetworkSession() {}
++    ~NetworkSession() {}
++
++    void write(const ServerPacket &msg, bool repeat = false)
++    {
++        ServerPacket sent(msg);
++        sent.player = code;
++        sent.room   = room;
++        write_msgs_.push_back(sent);
++        if (repeat)
++            this->repeat = sent;
++    }
++
++    void start()
++    {
++        repeat.header = 0x80;
++        running       = true;
++        ServerPacket sent;
++        sent.header = CL_REQUEST_CODE;
++        sent.room   = 0x1F2F3F4F;
++        write_msgs_.push_back(sent);
++    }
++
++    void close() { running = false; }
++
++    uint code    = 0;
++    uint partner = 0;
++    uint room    = 0;
++
++    bool verifyReceived = false;
++
++    bool retried = true;
++    uint retries = 0;
++    Uint32 retryAt = 0;
++
++    ServerPacket repeat;
++
++    // called once per frame from the main loop
++    void run()
++    {
++        // do we write anything
++        while (!write_msgs_.empty()) {
++            ServerPacket *send = &write_msgs_.front();
++            StrCopy(send->game, networkGame);
++            rsdk_net_send(send, PacketWireLength(*send));
++            bool leaving = send->header == 0xFF;
++            write_msgs_.pop_front();
++            if (leaving)
++                running = false;
++        }
++
++        // anything received?
++        static ServerPacket incoming;
++        for (int guard = 0; guard < 64; ++guard) {
++            memset(&incoming, 0, sizeof(incoming));
++            int n = rsdk_net_recv(&incoming, sizeof(ServerPacket));
++            if (n < 16)
++                break;
++            handle(incoming);
++        }
++
++        Uint32 now = SDL_GetTicks();
++        if (repeat.header != 0x80 && retried) {
++            retried = false;
++            retryAt = now + 1000;
++        }
++        else if (repeat.header == 0x80)
++            retries = 0;
++
++        if (!retried && (Sint32)(now - retryAt) >= 0) {
++            retried     = true;
++            repeat.room = room;
++            StrCopy(repeat.game, networkGame);
++            if (retries++ == 10)
++                rsdk_net_send(&repeat, PacketWireLength(repeat));
++        }
++
++        if (retries > 10) {
++            switch (repeat.header) {
++                case 0x01: {
++                    dcError   = 4;
++                    vsPlaying = false;
++                    running   = false;
++                    break;
++                }
++                case 0x00: {
++                    if (!room) {
++                        dcError   = 4;
++                        vsPlaying = false;
++                        running   = false;
++                    }
++                    break;
++                }
++            }
++        }
++    }
++
++    void leave()
++    {
++        ServerPacket send;
++        send.header = CL_LEAVE;
++        vsPlaying   = false;
++        write(send);
++    }
++
++private:
++    void handle(ServerPacket &msg)
++    {
++        if (!running)
++            return;
++        uint64_t nowTicks = SDL_GetPerformanceCounter();
++        lastPing          = ((nowTicks - lastTime) * 1000.0 / SDL_GetPerformanceFrequency());
++        lastTime          = nowTicks;
++        waitingForPing    = false;
++        if (!code) {
++            if (msg.header == SV_CODES && msg.player)
++                code = msg.player;
++            return;
++        }
++
++        switch (msg.header) {
++            case SV_CODES: {
++                if (vsPlaying)
++                    return;
++                room = msg.room;
++                if (msg.data.multiData.type > 2) {
++                    dcError = 3;
++                    leave();
++                    return;
++                }
++
++                if (msg.data.multiData.type - 1) {
++                    partner = *msg.data.multiData.data;
++                    Receive2PVSMatchCode(room);
++                    repeat.header = 0x80;
++                    return;
++                }
++                break;
++            }
++            case SV_NEW_PLAYER: {
++                if (partner)
++                    return;
++                repeat.header = 0x80;
++                vsPlayerID    = 0;
++                partner       = msg.player;
++                Receive2PVSMatchCode(room);
++                return;
++            }
++            case SV_DATA_VERIFIED:
++            // fallthrough
++            case SV_DATA: {
++                Receive2PVSData(&msg.data.multiData);
++                return;
++            }
++            case SV_RECEIVED: {
++                if (repeat.header == CL_DATA_VERIFIED)
++                    repeat.header = CL_QUERY_VERIFICATION;
++                return;
++            }
++            case SV_VERIFY_CLEAR: {
++                repeat.header = 0x80;
++                return;
++            }
++            case SV_NO_ROOM: {
++                leave();
++                dcError = 5;
++                return;
++            }
++            case SV_LEAVE: {
++                if (msg.player != partner)
++                    return;
++                leave();
++                dcError = 1;
++                return;
++            }
++        }
++    }
++
++    std::deque<ServerPacket> write_msgs_;
++};
++
++std::shared_ptr<NetworkSession> session;
++
++void InitNetwork()
++{
++    rsdk_net_reset();
++    session = std::make_shared<NetworkSession>();
++}
++
++void RunNetwork()
++{
++    if (!session)
++        InitNetwork();
++    else if (session->running) {
++        DisconnectNetwork();
++        InitNetwork();
++    }
++    session->start();
++}
++
++// Pumped once per frame by RetroEngine::WebFrame (there are no threads on the web)
++void PumpNetwork()
++{
++    if (session && session->running)
++        session->run();
++}
++
++void SendData(bool verify)
++{
++    if (!session)
++        return;
++    ServerPacket send;
++    send.header         = CL_DATA + verify;
++    send.data.multiData = multiplayerDataOUT;
++    session->write(send, verify);
++}
++
++void DisconnectNetwork(bool finalClose)
++{
++    if (session) {
++        if (session->running) {
++            session->leave();
++            session->run(); // flush the LEAVE packet
++        }
++        session->close();
++    }
++    rsdk_net_reset();
++
++    if (finalClose)
++        session.reset();
++}
++
++void SendServerPacket(ServerPacket &send, bool repeat)
++{
++    if (session)
++        session->write(send, repeat);
++}
++int GetRoomCode() { return session ? session->room : 0; }
++void SetRoomCode(int code)
++{
++    if (session)
++        session->room = code;
++}
++
++void SetNetworkGameName(int *a1, const char *name) { StrCopy(networkGame, name); }
++
++// The in-game "paste" button: a room picked in the web lobby takes priority over the system clipboard
++char *NetGetClipboardText()
++{
++    char buf[16];
++    int n = rsdk_net_pending_code(buf, sizeof(buf));
++    if (n > 0) {
++        char *out = (char *)SDL_malloc(n + 1);
++        memcpy(out, buf, n);
++        out[n] = 0;
++        return out;
++    }
++    return SDL_GetClipboardText();
++}
++void NetSetClipboardText(const char *text)
++{
++    rsdk_net_copy_text(text);
++    SDL_SetClipboardText(text);
++}
+diff --git a/RSDKv4/RetroEngine.cpp b/RSDKv4/RetroEngine.cpp
+index 5f48c28..63d4eb8 100644
+--- a/RSDKv4/RetroEngine.cpp
++++ b/RSDKv4/RetroEngine.cpp
+@@ -522,6 +522,117 @@ void RetroEngine::Init()
+ #endif
+ }
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++static unsigned long long web_target = 0, web_cur = 0, web_prev = 0;
++extern "C" {
++int web_frames = 0;
++int web_rect[4] = { 0, 0, 0, 0 };
++EMSCRIPTEN_KEEPALIVE void RSDKSetMobile(int mobile)
++{
++    Engine.gameDeviceType = mobile ? RETRO_MOBILE : RETRO_STANDARD;
++    Engine.gamePlatform   = mobile ? "MOBILE" : "STANDARD";
++}
++EMSCRIPTEN_KEEPALIVE int RSDKFrameCount() { return web_frames; }
++EMSCRIPTEN_KEEPALIVE int RSDKGameRect(int i) { return web_rect[i & 3]; }
++}
++void RetroEngine::WebFrame()
++{
++    unsigned long long &targetFreq = web_target, &curTicks = web_cur, &prevTicks = web_prev;
++    if (!running) {
++        emscripten_cancel_main_loop();
++        WriteSettings();
++#if RETRO_USE_MOD_LOADER
++        SaveMods();
++#endif
++        EM_ASM({ if (Module.onRSDKExit) Module.onRSDKExit(); });
++        return;
++    }
++
++#if !RETRO_USE_ORIGINAL_CODE
++        if (!vsync) {
++            curTicks = SDL_GetPerformanceCounter();
++            // Web: requestAnimationFrame can fire at 60/75/120/144Hz, so pace the game to its own refresh rate with an accumulator
++            if (curTicks + targetFreq / 16 < prevTicks + targetFreq)
++                return;
++            prevTicks += targetFreq;
++            if (curTicks > prevTicks + targetFreq * 4)
++                prevTicks = curTicks;
++        }
++        ++web_frames;
++
++        Engine.deltaTime = 1.0 / 60;
++#endif
++        running = ProcessEvents();
++#if RETRO_USE_NETWORKING
++        PumpNetwork();
++#endif
++
++        // Focus Checks
++        if (!(disableFocusPause & 2)) {
++            if (!Engine.hasFocus) {
++                if (!(Engine.focusState & 1))
++                    Engine.focusState = PauseSound() ? 3 : 1;
++            }
++            else if (Engine.focusState) {
++                if ((Engine.focusState & 2))
++                    ResumeSound();
++                Engine.focusState = 0;
++            }
++        }
++
++        if (!(Engine.focusState & 1) || vsPlaying) {
++#if !RETRO_USE_ORIGINAL_CODE
++            for (int s = 0; s < gameSpeed; ++s) {
++                ProcessInput();
++#endif
++
++#if !RETRO_USE_ORIGINAL_CODE
++                if (!masterPaused || frameStep) {
++#endif
++                    ProcessNativeObjects();
++#if !RETRO_USE_ORIGINAL_CODE
++                }
++#endif
++            }
++
++#if !RETRO_USE_ORIGINAL_CODE
++            if (!masterPaused || frameStep) {
++#endif
++                FlipScreen();
++
++#if !RETRO_USE_ORIGINAL_CODE
++#if RETRO_USING_OPENGL && RETRO_USING_SDL2
++                SDL_GL_SwapWindow(Engine.window);
++#endif
++                frameStep = false;
++            }
++#endif
++
++#if RETRO_REV00
++            Engine.message = MESSAGE_NONE;
++#endif
++
++#if RETRO_USE_HAPTICS
++            int hapticID = GetHapticEffectNum();
++            if (hapticID >= 0) {
++                // playHaptics(hapticID);
++            }
++            else if (hapticID == HAPTIC_STOP) {
++                // stopHaptics();
++            }
++#endif
++        }
++}
++
++void RetroEngine::Run()
++{
++    Engine.deltaTime = 0.0f;
++    web_target = SDL_GetPerformanceFrequency() / Engine.refreshRate;
++    web_prev   = SDL_GetPerformanceCounter();
++    emscripten_set_main_loop([]() { Engine.WebFrame(); }, 0, 1);
++}
++#else
+ void RetroEngine::Run()
+ {
+     Engine.deltaTime = 0.0f;
+@@ -618,6 +729,8 @@ void RetroEngine::Run()
+ #endif
+ }
+ 
++#endif
++
+ #if RETRO_USE_MOD_LOADER
+ const tinyxml2::XMLElement *FirstXMLChildElement(tinyxml2::XMLDocument *doc, const tinyxml2::XMLElement *elementPtr, const char *name)
+ {
+diff --git a/RSDKv4/RetroEngine.hpp b/RSDKv4/RetroEngine.hpp
+index 803ae1f..54f8591 100644
+--- a/RSDKv4/RetroEngine.hpp
++++ b/RSDKv4/RetroEngine.hpp
+@@ -427,6 +427,9 @@ public:
+ 
+     void Init();
+     void Run();
++#ifdef __EMSCRIPTEN__
++    void WebFrame();
++#endif
+ 
+     bool LoadGameConfig(const char *filepath);
+ #if RETRO_USE_MOD_LOADER
+diff --git a/RSDKv4/Script.cpp b/RSDKv4/Script.cpp
+index 71e569f..13d7e15 100644
+--- a/RSDKv4/Script.cpp
++++ b/RSDKv4/Script.cpp
+@@ -4105,7 +4105,7 @@ void ProcessScript(int scriptCodeStart, int jumpTableStart, byte scriptEvent)
+ #endif
+                     case VAR_ENGINETRIALMODE: scriptEng.operands[i] = Engine.trialMode; break;
+ #if !RETRO_REV00
+-                    case VAR_ENGINEDEVICETYPE: scriptEng.operands[i] = RETRO_DEVICETYPE; break;
++                    case VAR_ENGINEDEVICETYPE: scriptEng.operands[i] = Engine.gameDeviceType; break;
+ #endif
+ 
+ #if RETRO_REV03
